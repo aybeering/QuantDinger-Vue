@@ -170,6 +170,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch, shallowRef, getCurrentInstance } from 'vue'
 import { init, registerIndicator, registerOverlay } from 'klinecharts'
 import request from '@/utils/request'
+import { getPredictionMarketKlines, getPredictionMarketSignals } from '@/api/prediction-market'
 import { decryptCodeAuto, needsDecrypt } from '@/utils/codeDecrypt'
 import ExchangeKlineWs from '@/utils/exchangeWs'
 import { usePyodide } from '@/services/pyodide/usePyodide'
@@ -365,6 +366,19 @@ export default {
 
     // 画线工具定义（使用 computed 实现多语言支持）
     const { proxy } = getCurrentInstance()
+
+    const isPredictionMarket = () => props.market === 'PredictionMarket'
+
+    const fetchKlineResponse = (params) => {
+      if (isPredictionMarket()) {
+        return getPredictionMarketKlines(params)
+      }
+      return request({
+        url: '/api/indicator/kline',
+        method: 'get',
+        params
+      })
+    }
 
     const drawingTools = computed(() => [
       {
@@ -1553,6 +1567,69 @@ registerOverlay({
       })
     }
 
+    const findNearestBar = (data, timestamp) => {
+      if (!data || !data.length || !timestamp) return null
+      let target = Number(timestamp)
+      if (target < 1e10) target *= 1000
+      let best = data[data.length - 1]
+      let bestDistance = Math.abs((best.timestamp || best.time || 0) - target)
+      for (let i = data.length - 2; i >= 0; i--) {
+        const ts = data[i].timestamp || data[i].time || 0
+        const distance = Math.abs(ts - target)
+        if (distance < bestDistance) {
+          best = data[i]
+          bestDistance = distance
+        }
+      }
+      return best
+    }
+
+    const renderPredictionMarketSignalOverlay = async (internalData) => {
+      if (!isPredictionMarket() || !chartRef.value || !internalData || !internalData.length) return
+      try {
+        const response = await getPredictionMarketSignals()
+        if (!response || response.code !== 1 || !response.data) return
+
+        const signal = response.data
+        const leadLag = signal.lead_lag || {}
+        const direction = leadLag.direction
+        if (direction !== 'Up' && direction !== 'Down') return
+
+        const chartPoint = signal.chart_point || {}
+        const ts = chartPoint.t ? chartPoint.t * 1000 : (signal.ts_ns ? signal.ts_ns / 1000000 : null)
+        const bar = findNearestBar(internalData, ts)
+        if (!bar) return
+
+        const isUp = direction === 'Up'
+        const range = Math.max((Number(bar.high) || 0) - (Number(bar.low) || 0), (Number(bar.close) || 0) * 0.002)
+        const anchorPrice = isUp ? Number(bar.low) : Number(bar.high)
+        const markerPrice = isUp ? anchorPrice - range * 0.35 : anchorPrice + range * 0.35
+        const edge = Number(leadLag.net_edge_bps)
+        const text = `${isUp ? 'UP' : 'DOWN'}${Number.isFinite(edge) ? ` ${edge.toFixed(0)}bp` : ''}`
+        const timestamp = bar.timestamp || bar.time
+
+        const overlayId = chartRef.value.createOverlay({
+          name: 'signalTag',
+          points: [
+            { timestamp, value: markerPrice },
+            { timestamp, value: anchorPrice }
+          ],
+          extendData: {
+            text,
+            color: isUp ? '#00C853' : '#FF4D8D',
+            side: isUp ? 'buy' : 'sell',
+            action: isUp ? 'buy_up' : 'buy_down',
+            price: leadLag.entry_price
+          },
+          lock: true
+        }, 'candle_pane')
+        if (overlayId) {
+          addedSignalOverlayIds.value.push(overlayId)
+        }
+      } catch (e) {
+      }
+    }
+
     /**
      * @param {Array} data 内部格式 K 线
      * @param {{ force?: boolean }} options force=true 时总是向父组件发价格（换标的/全量加载）
@@ -1656,15 +1733,11 @@ registerOverlay({
       try {
         let formattedData = []
         try {
-          const response = await request({
-            url: '/api/indicator/kline',
-            method: 'get',
-            params: {
-              market: props.market,
-              symbol: props.symbol,
-              timeframe: props.timeframe,
-              limit: 500
-            }
+          const response = await fetchKlineResponse({
+            market: props.market,
+            symbol: props.symbol,
+            timeframe: props.timeframe,
+            limit: 500
           })
 
           if (response.code === 1 && response.data && Array.isArray(response.data)) {
@@ -1681,10 +1754,10 @@ registerOverlay({
           throw apiErr
         }
 
-        // 检查数据是否为空
-        if (!formattedData || formattedData.length === 0) {
-          throw new Error('未获取到K线数据')
-        }
+	        // 检查数据是否为空
+	        if (!formattedData || formattedData.length === 0) {
+	          throw new Error(isPredictionMarket() ? '等待 Collector K 线数据' : '未获取到K线数据')
+	        }
 
         klineData.value = formattedData
         hasMoreHistory.value = true
@@ -1743,8 +1816,10 @@ registerOverlay({
             }, 1500)
           }
         })
-      } catch (err) {
-        error.value = proxy.$t('dashboard.indicator.error.loadDataFailed') + ': ' + (err.message || proxy.$t('dashboard.indicator.error.loadDataFailedDesc'))
+	      } catch (err) {
+	        error.value = isPredictionMarket()
+	          ? (err.message || '等待 Collector K 线数据')
+	          : proxy.$t('dashboard.indicator.error.loadDataFailed') + ': ' + (err.message || proxy.$t('dashboard.indicator.error.loadDataFailedDesc'))
         // 清空K线数据，不显示图表
         klineData.value = []
         // 如果有图表实例，清空数据
@@ -1795,16 +1870,20 @@ registerOverlay({
         // timestamp 是毫秒时间戳，转换为秒级用于 API
         const beforeTime = Math.floor(timestamp / 1000)
 
-        const response = await request({
-          url: '/api/indicator/kline',
-          method: 'get',
-          params: {
-            market: props.market,
-            symbol: props.symbol,
-            timeframe: props.timeframe,
-            limit: 500,
-            before_time: beforeTime // 获取此时间之前的数据
+        if (isPredictionMarket()) {
+          hasMoreHistory.value = false
+          if (chartRef.value && typeof chartRef.value.noMoreData === 'function') {
+            chartRef.value.noMoreData()
           }
+          return
+        }
+
+        const response = await fetchKlineResponse({
+          market: props.market,
+          symbol: props.symbol,
+          timeframe: props.timeframe,
+          limit: 500,
+          before_time: beforeTime // 获取此时间之前的数据
         })
 
         if (response.code === 1 && response.data && Array.isArray(response.data)) {
@@ -1923,16 +2002,17 @@ registerOverlay({
         // 获取当前最早的数据时间（转换为秒级用于 API）
         const earliestTimestamp = klineData.value[0].timestamp
         const earliestTime = Math.floor(earliestTimestamp / 1000) // 转换为秒级
-        const response = await request({
-          url: '/api/indicator/kline',
-          method: 'get',
-          params: {
-            market: props.market,
-            symbol: props.symbol,
-            timeframe: props.timeframe,
-            limit: 500,
-            before_time: earliestTime // 获取此时间之前的数据
-          }
+        if (isPredictionMarket()) {
+          hasMoreHistory.value = false
+          return
+        }
+
+        const response = await fetchKlineResponse({
+          market: props.market,
+          symbol: props.symbol,
+          timeframe: props.timeframe,
+          limit: 500,
+          before_time: earliestTime // 获取此时间之前的数据
         })
 
         if (response.code === 1 && response.data && Array.isArray(response.data)) {
@@ -1990,15 +2070,11 @@ registerOverlay({
 
       try {
         // 只获取最新的5根K线用于更新
-        const response = await request({
-          url: '/api/indicator/kline',
-          method: 'get',
-          params: {
-            market: props.market,
-            symbol: props.symbol,
-            timeframe: props.timeframe,
-            limit: 5 // 只获取最新5根
-          }
+        const response = await fetchKlineResponse({
+          market: props.market,
+          symbol: props.symbol,
+          timeframe: props.timeframe,
+          limit: 5 // 只获取最新5根
         })
 
         if (response.code === 1 && response.data && Array.isArray(response.data) && response.data.length > 0) {
@@ -3755,6 +3831,7 @@ registerOverlay({
         } catch (e) {
         }
       }
+      await renderPredictionMarketSignalOverlay(internalData)
       if (mainPaneOverlayFigures.length > 0) {
         try {
           const combinedName = `QD_MAIN_OVERLAY_${mainPaneOverlaySignatureParts.join('_').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 120)}`

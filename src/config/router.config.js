@@ -7,33 +7,35 @@ export const asyncRouterMap = [
     name: 'index',
     component: BasicLayout,
     meta: { title: 'menu.home' },
-    redirect: '/ai-asset-analysis',
+    redirect: '/indicator-ide',
     children: [
-      // 1. AI资产分析（首页）
-      // keepAlive: true so the heavy market-data fetches (sentiment / indices /
-      // heatmap / calendar / opportunities / watchlist prices) only run on the
-      // first visit. The component handles its own "data is stale" refresh in
-      // `activated()`. Disabling this again will reintroduce a 1~3s cold start
-      // every time the user navigates back here.
+      // 旧路由兼容：AI 资产分析 → 指标 IDE
       {
         path: '/ai-asset-analysis',
         name: 'AIAssetAnalysis',
-        component: () => import('@/views/ai-asset-analysis'),
-        meta: { title: 'menu.dashboard.aiAssetAnalysis', keepAlive: true, icon: 'appstore', permission: ['dashboard'] }
+        redirect: '/indicator-ide',
+        hidden: true
       },
-      // 2. 指标市场（浏览/购买指标，排在图表页之上）
+      // 旧路由兼容：指标市场 → 指标 IDE
       {
         path: '/indicator-community',
         name: 'IndicatorCommunity',
-        component: () => import('@/views/indicator-community'),
-        meta: { title: 'menu.dashboard.community', keepAlive: false, icon: 'shop', permission: ['dashboard'] }
+        redirect: '/indicator-ide',
+        hidden: true
       },
-      // 3. 指标 IDE（图表 + 代码编辑 + 回测一体化）
+      // 1. 指标 IDE（图表 + 代码编辑 + 回测一体化）
       {
         path: '/indicator-ide',
         name: 'IndicatorIDE',
         component: () => import('@/views/indicator-ide'),
         meta: { title: 'menu.dashboard.indicatorIde', keepAlive: true, icon: 'code', permission: ['dashboard'] }
+      },
+      // 2. 复盘区（指标 IDE 副本）
+      {
+        path: '/review-zone',
+        name: 'ReviewZone',
+        component: () => import('@/views/review-zone'),
+        meta: { title: 'menu.dashboard.reviewZone', keepAlive: true, icon: 'audit', permission: ['dashboard'] }
       },
       // 4. 策略与实盘（指标信号策略：创建 / 管理 / 与实盘联动；不含 Python 脚本策略）
       {

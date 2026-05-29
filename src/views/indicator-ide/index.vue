@@ -220,6 +220,26 @@
               >
                 <div class="ide-chart-fs-row">
                   <div class="chart-panel">
+                    <div v-if="isPredictionMarketSelected" class="pm-health-strip">
+                      <div class="pm-health-strip__head">
+                        <a-icon type="dashboard" class="pm-health-strip__icon" />
+                        <span class="pm-health-strip__title">{{ $t('indicatorIde.predictionHealth.title') }}</span>
+                        <a-icon v-if="predictionHealthLoading" type="loading" spin class="pm-health-strip__spin" />
+                      </div>
+                      <div class="pm-health-strip__metrics">
+                        <div
+                          v-for="metric in predictionHealthMetrics"
+                          :key="metric.key"
+                          class="pm-health-metric"
+                        >
+                          <span class="pm-health-metric__label">{{ metric.label }}</span>
+                          <span class="pm-health-metric__value" :class="metric.toneClass">
+                            <span class="pm-health-metric__dot" :class="metric.toneClass" />
+                            {{ metric.display }}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
                     <div class="chart-panel-toolbar">
                       <div class="chart-panel-toolbar-top">
                         <span class="chart-panel-toolbar-title">{{ $t('indicatorIde.chartWindow') }}</span>
@@ -269,7 +289,7 @@
                             @change="handleWatchlistChange"
                           >
                             <a-select-option
-                              v-for="w in watchlist"
+                              v-for="w in displayWatchlist"
                               :key="`${w.market}:${w.symbol}`"
                               :value="`${w.market}:${w.symbol}`"
                             >
@@ -426,7 +446,7 @@
                         @change="handleWatchlistChange"
                       >
                         <a-select-option
-                          v-for="w in watchlist"
+                          v-for="w in displayWatchlist"
                           :key="`bt-${w.market}:${w.symbol}`"
                           :value="`${w.market}:${w.symbol}`"
                         >
@@ -1502,6 +1522,7 @@ import { formatBacktestTime } from '@/utils/userTime'
 import { resolveExperimentIndicatorParams } from '@/utils/experimentOverrides'
 import { getUserInfo } from '@/api/login'
 import { getWatchlist, addWatchlist, searchSymbols } from '@/api/market'
+import { getPredictionMarketSignals } from '@/api/prediction-market'
 import KlineChart from '@/views/indicator-analysis/components/KlineChart.vue'
 import BacktestHistoryDrawer from '@/views/indicator-analysis/components/BacktestHistoryDrawer.vue'
 import QuickTradePanel from '@/components/QuickTradePanel/QuickTradePanel'
@@ -1529,7 +1550,12 @@ const DATE_PRESETS = [
 ]
 
 /** 与指标分析 / AI 资产分析一致的市场列表（含 A 股、H 股、预测市场） */
-const IDE_ADD_MARKET_KEYS = ['Crypto', 'USStock', 'CNStock', 'HKStock', 'Forex', 'Futures']
+const IDE_ADD_MARKET_KEYS = ['Crypto', 'USStock', 'CNStock', 'HKStock', 'Forex', 'Futures', 'PredictionMarket']
+const PREDICTION_MARKET_BUILTIN_WATCHLIST = {
+  market: 'PredictionMarket',
+  symbol: 'BTC 15MIN',
+  name: ''
+}
 
 function purchasedMarketHintStorageKey (userId) {
   const u = userId != null && userId !== '' ? String(userId) : '0'
@@ -1589,6 +1615,9 @@ export default {
       timeframe: '1D',
       watchlist: [],
       selectedWatchlistKey: 'Crypto:BTC/USDT',
+      predictionSignal: null,
+      predictionHealthLoading: false,
+      predictionHealthRefreshTimer: null,
 
       initialCapital: 10000,
       leverage: 1,
@@ -1709,6 +1738,35 @@ export default {
     }
   },
   computed: {
+    displayWatchlist () {
+      const rows = [...(this.watchlist || [])]
+      const builtin = PREDICTION_MARKET_BUILTIN_WATCHLIST
+      const builtinKey = `${builtin.market}:${builtin.symbol}`
+      if (!rows.some(w => w && `${w.market}:${w.symbol}` === builtinKey)) {
+        rows.unshift({ ...builtin })
+      }
+      return rows
+    },
+    isPredictionMarketSelected () {
+      return this.market === 'PredictionMarket'
+    },
+    predictionHealth () {
+      return (this.predictionSignal && this.predictionSignal.health) || {}
+    },
+    predictionHealthMetrics () {
+      const h = this.predictionHealth
+      const mk = (key, labelKey, field) => ({
+        key,
+        label: this.$t(labelKey),
+        display: this.formatPredictionHealthLatency(h[field]),
+        toneClass: this.predictionHealthLatencyClass(h[field])
+      })
+      return [
+        mk('binance', 'indicatorIde.predictionHealth.binance', 'binance_age_ms'),
+        mk('clob_up', 'indicatorIde.predictionHealth.clobUp', 'clob_up_age_ms'),
+        mk('clob_down', 'indicatorIde.predictionHealth.clobDown', 'clob_down_age_ms')
+      ]
+    },
     sortedCodeQualityHints () {
       const order = { error: 0, warn: 1, info: 2 }
       return [...(this.codeQualityHints || [])].sort(
@@ -2251,6 +2309,7 @@ export default {
       this.initCodeMirror()
       this.ensureChartReady()
       this.applyIdeOverlayContainers()
+      this.syncPredictionHealthRefresh()
     })
   },
   beforeDestroy () {
@@ -2271,6 +2330,7 @@ export default {
     clearInterval(this.elapsedTimer)
     clearTimeout(this.addSearchTimer)
     if (this.ideAiTipTimer) clearInterval(this.ideAiTipTimer)
+    this.stopPredictionHealthRefresh()
     if (this.experimentAbortController) {
       try { this.experimentAbortController.abort() } catch (_) {}
       this.experimentAbortController = null
@@ -2504,7 +2564,7 @@ export default {
     reconcileIdeMarketFromWatchlist () {
       const key = this.selectedWatchlistKey
       if (!key || key === '__add__') return
-      const row = (this.watchlist || []).find(
+      const row = (this.displayWatchlist || []).find(
         w => w && w.market && w.symbol && `${w.market}:${w.symbol}` === key
       )
       if (row) {
@@ -4935,7 +4995,7 @@ export default {
         return
       }
       if (val) {
-        const row = (this.watchlist || []).find(
+        const row = (this.displayWatchlist || []).find(
           w => w && w.market && w.symbol && `${w.market}:${w.symbol}` === val
         )
         if (row) {
@@ -4953,9 +5013,67 @@ export default {
         this.market = ''
         this.symbol = ''
       }
+      this.syncPredictionHealthRefresh()
     },
+
+    syncPredictionHealthRefresh () {
+      if (this.isPredictionMarketSelected) {
+        this.refreshPredictionHealth()
+        this.startPredictionHealthRefresh()
+        return
+      }
+      this.predictionSignal = null
+      this.stopPredictionHealthRefresh()
+    },
+
+    startPredictionHealthRefresh () {
+      if (this.predictionHealthRefreshTimer) return
+      this.predictionHealthRefreshTimer = setInterval(() => {
+        this.refreshPredictionHealth()
+      }, 10000)
+    },
+
+    stopPredictionHealthRefresh () {
+      if (!this.predictionHealthRefreshTimer) return
+      clearInterval(this.predictionHealthRefreshTimer)
+      this.predictionHealthRefreshTimer = null
+    },
+
+    async refreshPredictionHealth () {
+      if (!this.isPredictionMarketSelected || this.predictionHealthLoading) return
+      this.predictionHealthLoading = true
+      try {
+        const res = await getPredictionMarketSignals()
+        if (res && res.code === 1) {
+          this.predictionSignal = res.data || null
+        } else {
+          this.predictionSignal = null
+        }
+      } catch (_) {
+        this.predictionSignal = null
+      } finally {
+        this.predictionHealthLoading = false
+      }
+    },
+
+    formatPredictionHealthLatency (ms) {
+      if (ms == null || ms === '') return this.$t('indicatorIde.predictionHealth.unavailable')
+      const n = Number(ms)
+      if (!isFinite(n)) return this.$t('indicatorIde.predictionHealth.unavailable')
+      return `${Math.round(n)} ms`
+    },
+
+    predictionHealthLatencyClass (ms) {
+      if (ms == null || ms === '') return 'pm-health--muted'
+      const n = Number(ms)
+      if (!isFinite(n)) return 'pm-health--muted'
+      if (n < 200) return 'pm-health--ok'
+      if (n <= 300) return 'pm-health--warn'
+      return 'pm-health--bad'
+    },
+
     getMarketColor (m) {
-      const colors = { Crypto: 'orange', USStock: 'blue', CNStock: 'magenta', HKStock: 'red', Forex: 'green', Futures: 'purple' }
+      const colors = { Crypto: 'orange', USStock: 'blue', CNStock: 'magenta', HKStock: 'red', Forex: 'green', Futures: 'purple', PredictionMarket: 'pink' }
       return colors[m] || 'default'
     },
     marketLabel (m) {
@@ -5182,6 +5300,7 @@ export default {
     },
     market () {
       this.schedulePersistIdeUiState()
+      this.syncPredictionHealthRefresh()
     },
     selectedIndicatorId () {
       this.schedulePersistIdeUiState()
@@ -6444,6 +6563,87 @@ body.realdark .backtest-panel-toolbar {
   overflow: visible;
   position: relative;
   z-index: 2;
+}
+.pm-health-strip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid #edf0f5;
+  background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+}
+.pm-health-strip__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pm-health-strip__icon {
+  color: #64748b;
+  font-size: 12px;
+}
+.pm-health-strip__title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #475569;
+  white-space: nowrap;
+}
+.pm-health-strip__spin {
+  font-size: 11px;
+  color: #94a3b8;
+}
+.pm-health-strip__metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px 16px;
+}
+.pm-health-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pm-health-metric__label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  white-space: nowrap;
+}
+.pm-health-metric__value {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pm-health-metric__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.pm-health--ok {
+  color: #047857;
+  .pm-health-metric__dot { background: #10b981; }
+}
+.pm-health--warn {
+  color: #b45309;
+  .pm-health-metric__dot { background: #f59e0b; }
+}
+.pm-health--bad {
+  color: #be123c;
+  .pm-health-metric__dot { background: #f43f5e; }
+}
+.pm-health--muted {
+  color: #94a3b8;
+  .pm-health-metric__dot { background: #cbd5e1; }
 }
 .chart-panel {
   flex: 1;
@@ -7850,6 +8050,7 @@ body.realdark .backtest-panel-toolbar {
 /deep/ .wl-mkt-hkstock { background: #f5222d; }
 /deep/ .wl-mkt-forex { background: #52c41a; }
 /deep/ .wl-mkt-futures { background: #722ed1; }
+/deep/ .wl-mkt-predictionmarket { background: #ff85c0; }
 /deep/ .wl-opt-symbol { font-weight: 600; font-size: 12px; }
 /deep/ .wl-opt-name { color: #8c8c8c; font-size: 10px; margin-left: 3px; }
 
@@ -7935,6 +8136,17 @@ body.realdark .backtest-panel-toolbar {
   .ide-quick-right--chart-fs {
     border-left-color: #303030;
   }
+  .pm-health-strip {
+    border-bottom-color: #303030;
+    background: linear-gradient(180deg, #1a1f2e 0%, #141414 100%);
+  }
+  .pm-health-strip__icon { color: rgba(255, 255, 255, 0.45); }
+  .pm-health-strip__title { color: rgba(255, 255, 255, 0.65); }
+  .pm-health-metric__label { color: rgba(255, 255, 255, 0.45); }
+  .pm-health--ok { color: #34d399; .pm-health-metric__dot { background: #34d399; } }
+  .pm-health--warn { color: #fbbf24; .pm-health-metric__dot { background: #fbbf24; } }
+  .pm-health--bad { color: #fb7185; .pm-health-metric__dot { background: #fb7185; } }
+  .pm-health--muted { color: rgba(255, 255, 255, 0.35); .pm-health-metric__dot { background: rgba(255, 255, 255, 0.25); } }
   .chart-panel {
     background: #141414;
     border-bottom-color: #303030;
@@ -8547,6 +8759,7 @@ body.dark .indicator-ide .result-tabs .ant-tabs-tab-active {
   .wl-mkt-hkstock { background: #f5222d; }
   .wl-mkt-forex { background: #52c41a; }
   .wl-mkt-futures { background: #722ed1; }
+  .wl-mkt-predictionmarket { background: #ff85c0; }
   .wl-opt-symbol {
     font-weight: 600;
     font-size: 13px;
